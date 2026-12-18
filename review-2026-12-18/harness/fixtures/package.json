@@ -1,0 +1,14 @@
+{
+  "name": "unifi-backup-reader-fixtures",
+  "private": true,
+  "description": "Synthetic UniFi backup fixtures and a Playwright end-to-end check for index.html",
+  "scripts": {
+    "generate": "node generate.js",
+    "e2e": "node e2e.js",
+    "test": "node generate.js && node e2e.js"
+  },
+  "dependencies": {
+    "axe-core": "^4.14.1",
+    "fflate": "^0.8.2"
+  }
+}

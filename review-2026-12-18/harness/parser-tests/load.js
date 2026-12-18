@@ -1,0 +1,10 @@
+const fs=require('fs'),vm=require('vm');
+const ctx={console,TextDecoder,TextEncoder,Uint8Array,DataView,Map,Set,WeakMap,Object,Array,Math,Error,JSON,Date,String,Number,parseInt,isNaN,setTimeout,Promise,Symbol,RangeError,TypeError};
+ctx.window=ctx; ctx.self=ctx; ctx.globalThis=ctx;
+vm.createContext(ctx);
+vm.runInContext(fs.readFileSync(__dirname+'/fflate.js','utf8'),ctx);
+vm.runInContext(fs.readFileSync(__dirname+'/aes.js','utf8'),ctx);
+let core=fs.readFileSync(__dirname+'/core.js','utf8');
+core += '\n;globalThis.API={bson,parseArchive,parsePlainStream,decodePostgresValue,parsePostgresJsonl,postgresViewCollections,decodeDatabase,isZip,isGzip,isTar,repairZip,unzipTolerant,decrypt,decryptUnifi,gunzipStreaming,tolerantGunzip,tarEntries,UNF_KEY,UNF_IV,UNIFI_KEY};';
+vm.runInContext(core,ctx);
+module.exports={...ctx.API, fflate:ctx.fflate, aesjs:ctx.aesjs};
