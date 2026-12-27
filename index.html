@@ -1617,6 +1617,10 @@ pre.raw {
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
           Export JSON
         </button>
+        <button class="btn btn-outline" id="dl-json-redacted" title="Same export with passwords, keys, account details and any field not known to be safe removed. Review the file before sharing it.">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><polyline points="9 12 11 14 15 10"/></svg>
+          Export redacted JSON
+        </button>
       </div>
     </div>
   </aside>
@@ -5767,6 +5771,168 @@ function downloadJSON(obj, filename) {
   setTimeout(() => URL.revokeObjectURL(url), 1000); // revoking at once can cancel the download
 }
 
+// ─── Redacted export ─────────────────────────────────────────────────────
+// Works from a safe list: text is kept only when its field name is listed here,
+// so a secret in a field nobody thought of is removed rather than leaked.
+// Field names, true/false, null and empty values always stay.
+const REDACTED = '[redacted]'; // the field name says it is a secret
+const REMOVED = '[removed]';   // the field is not on the safe list
+const words = s => new Set(s.trim().split(/\s+/));
+
+// Names people typed. Also checked for secrets pasted into them.
+const SAFE_TEXT = words(`name desc description hostname local_dns_record domain_name`);
+
+// Addresses, ports, modes and other plain settings.
+const SAFE_PLAIN = words(`
+  type purpose role action protocol proto ip_version index model version timezone status feature state
+  ip_subnet gateway networkgroup network_group wan_networkgroup wan_network_group vlan vlan_id vpn_type wan_type wan_type_v6
+  setting_preference dhcpd_start dhcpd_stop dhcpd_gateway dhcpd_dns_1 dhcpd_dns_2 dhcpd_dns_3 dhcpd_dns_4
+  dhcpd_ntp_1 dhcpd_ntp_2 dhcpd_unifi_controller gateway_type ipv6_interface_type ipv6_setting_preference ipv6_ra_priority
+  zone_key default_action ruleset connection_state_type connection_states match_ip_sec_type
+  icmp_typename icmpv6_typename icmp_v6_typename group_type group_members
+  matching_target matching_target_type port_matching_type port ports ips mac macs client_macs mac_address mac_addresses
+  src src_ip src_address src_address_ipv6 src_port src_mac_address src_networkconf_type source_ip source_port
+  dst_ip dst_address dst_address_ipv6 dst_port dst_networkconf_type destination_ip destination_port
+  fwd fwd_port forward_ip forward_port pfwd_interface destination_interface source_interface
+  translation_ip translated_ip translation_port in_interface out_interface interface
+  ip_addresses ip_ranges ip_or_subnet ip_start ip_stop port_start port_stop domain domains web_domains regions
+  next_hop next_hop_type static_route_network static_route_nexthop static_route_type static_route_interface
+  target_type objective mode repeat_on_days date date_start date_end time_range_start time_range_end
+  security wpa_mode wlan_band wlan_bands device_macs mdns_mode mode_type predefined_services
+  forward op_mode native_networkconf_id tagged_vlan_mgmt port_idx
+  hardware_shortname firmware_version cron_expression default_security_posture enabled_for
+`);
+// A gateway reports its public address here, so only local addresses are kept.
+const LOCAL_ONLY = words(`ip fixed_ip last_ip ipv6_subnet`);
+
+const SECRET_KEY_RE = /^x_|pass(word|wd|phrase|code|_|$)|pwd|secret|shadow|token|psk|pre_?shared|credential|private|community|cert|recovery|voucher|oauth|license|cookie|session|signature|salt|seed|webhook|user_?name|e_?mail|phone|login|anonymous|(^|_)(sso|otp|totp|mfa|2fa|pins?|code|auth|keys?|hash|sha\d*)(_|$)|(api|auth|iapp|public|encryption|access)_?key|Keys?$|ovpn|openvpn_conf/i;
+// Accounts, tokens, vouchers and generated router configs (which repeat VPN peers and
+// dynamic DNS names): only record ids and true/false are kept.
+const PRIVATE_COLLECTION_RE = /admin|account|radius_user|ulp_|sso|oauth|token|api_?key|teleport|voucher|payment|hotspot_?op|guest|credential|certificate|matter|thread|vpn_server_user|wireguard_user|dynamic_?dns|diagnostics|portal_?file|magic|sdwan|invit|session/i;
+const PRIVATE_COLLECTION_KEYS = words(`_id id site_id network_id`);
+
+const ID_VALUE_RE = /^([0-9a-f]{24}|[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})$/i;
+const LOCAL_ADDRESS_RE = /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.|127\.|f[cd][0-9a-f]{2}:|fe80:)[0-9a-f.:]*(\/\d{1,3})?$/i;
+const NUMBER_KEY_RE = /(^|_)(ids?|vlan|ports?|index|idx|at|ts|time|timestamp|datetime|seen|leasetime|lifetime|timeout|interval|rate|kbps|size|mtu|priority)$/i;
+
+const keyIsSecret = key => !SAFE_TEXT.has(key) && !SAFE_PLAIN.has(key) && SECRET_KEY_RE.test(key);
+
+// Text shaped like a credential, whatever field it is in.
+function looksSecret(s) {
+  if (ID_VALUE_RE.test(s)) return false;
+  return s.length > 300 ||
+    /-----BEGIN|\beyJ[\w-]{8,}|:\/\/[^\/\s]*@|\$[0-9a-z]{1,8}\$/i.test(s) ||
+    /password|passwd|passphrase|passcode|\b(pass|pwd?|psk|pin|secret|token|key)\b\s*([:=]|is\b)/i.test(s) ||
+    (s.match(/[A-Za-z0-9+\/_=-]{32,}/g) || []).some(run => /\d/.test(run) && /[A-Za-z]/.test(run));
+}
+
+// PostgreSQL backups hold JSON inside strings, so secrets can sit one level down.
+function embeddedJson(s) {
+  if (!/^\s*[\[{"]/.test(s)) return undefined;
+  try { return JSON.parse(s); } catch { return undefined; }
+}
+
+// Every value stored in a secret field, so copies of it elsewhere are caught too.
+function collectSecrets(value, secret, out) {
+  if (value === null || value === undefined || typeof value === 'boolean') return;
+  if (typeof value === 'object') {
+    const typed = !Array.isArray(value) && Object.hasOwn(value, '_vt');
+    for (const [k, v] of Object.entries(value)) {
+      if (k === '_vt') continue;
+      collectSecrets(v, secret || (!typed && !Array.isArray(value) && keyIsSecret(k)), out);
+    }
+    return;
+  }
+  const text = String(value);
+  const inner = typeof value === 'string' ? embeddedJson(text) : undefined;
+  if (inner !== undefined) return collectSecrets(inner, secret, out);
+  if (secret && text.trim().length >= 4 && text.toLowerCase() !== 'default') out.add(text.trim().toLowerCase());
+}
+
+function redactExport(obj) {
+  const secrets = new Set();
+  collectSecrets(obj.collections, false, secrets);
+  collectSecrets(obj.consoleMeta, false, secrets);
+  const holdsSecret = s => {
+    const text = s.trim().toLowerCase();
+    if (secrets.has(text)) return true;
+    for (const known of secrets) if (known.length >= 6 && text.includes(known)) return true;
+    return false;
+  };
+
+  const isPrivate = coll => PRIVATE_COLLECTION_RE.test(coll);
+  const string = (s, key, coll) => {
+    if (s === '') return s;
+    if (isPrivate(coll)) return PRIVATE_COLLECTION_KEYS.has(key) && ID_VALUE_RE.test(s) ? s : REDACTED;
+    if (keyIsSecret(key)) return REDACTED;
+    const inner = embeddedJson(s);
+    if (inner !== undefined) return JSON.stringify(walk(inner, key, coll));
+    if (looksSecret(s)) return REDACTED;
+    if (SAFE_TEXT.has(key)) return holdsSecret(s) ? REDACTED : s;
+    if (SAFE_PLAIN.has(key)) return s;
+    if (LOCAL_ONLY.has(key)) return LOCAL_ADDRESS_RE.test(s) ? s : REMOVED;
+    if (/(^|_)ids?$/.test(key) && ID_VALUE_RE.test(s)) return s;
+    if (coll === 'id_mapping' && (key === 'source' || key === 'target') && ID_VALUE_RE.test(s)) return s;
+    if (coll === 'predefined_firewall_rule' && key === 'target') return s;
+    return REMOVED;
+  };
+  const number = (n, key, coll) => {
+    if (isPrivate(coll) || keyIsSecret(key)) return REDACTED;
+    // A long number in an unknown field could be a PIN or an access code.
+    return Math.abs(n) < 1000 || SAFE_PLAIN.has(key) || NUMBER_KEY_RE.test(key) ? n : REMOVED;
+  };
+  // Field names stay, except map keys that are not plain names, MACs, IPs or ids.
+  const safeKey = (k, i) => /^[\w$.:-]{1,64}$/.test(k) && (ID_VALUE_RE.test(k) || !/^(?=.*\d)(?=.*[a-z])[\w-]{32,}$/i.test(k)) &&
+    !(/\d/.test(k) && !keyIsSecret(k) && secrets.has(k.toLowerCase())) ? k : `${REMOVED} ${i}`;
+
+  function walk(value, key, coll) {
+    if (value === null || value === undefined || typeof value === 'boolean') return value;
+    if (typeof value === 'number') return number(value, key, coll);
+    if (typeof value === 'string') return string(value, key, coll);
+    if (value instanceof Date) return isPrivate(coll) || keyIsSecret(key) ? REDACTED : value;
+    if (Array.isArray(value)) {
+      if (value.length && keyIsSecret(key)) return REDACTED;
+      return value.map(v => walk(v, key, coll));
+    }
+    if (typeof value !== 'object') return REMOVED;
+    if (Object.hasOwn(value, '_vt')) {
+      // A typed column: its content belongs to the column's own field name.
+      return Object.fromEntries(Object.entries(value).map(([k, v]) => {
+        if (k === '_vt') return [k, /^[a-z0-9_]{1,24}$/i.test(v) ? v : REMOVED];
+        if (k !== 'json' || typeof v !== 'string' || v === '') return [safeKey(k, 0), walk(v, key, coll)];
+        try { return [k, JSON.stringify(walk(JSON.parse(v), key, coll))]; }
+        catch { return [k, JSON.stringify(REDACTED)]; }
+      }));
+    }
+    if (Object.keys(value).length && keyIsSecret(key)) return REDACTED;
+    return Object.fromEntries(Object.entries(value).map(([k, v], i) => [safeKey(k, i), walk(v, k, coll)]));
+  }
+
+  const { apps, packages, metadata = {}, uosManifest = {} } = obj.consoleMeta || {};
+  const { version, format, databaseFormat, timestamp } = obj.meta || {};
+  const out = {
+    exportedAt: obj.exportedAt,
+    redaction: `Values shown as ${REDACTED} were secret or private. Values shown as ${REMOVED} were in fields not known to be safe.`,
+    meta: { version, format, databaseFormat, timestamp },
+    // The rest of the console data is account ids, hostnames and password hashes.
+    consoleMeta: {
+      apps, networkVersion: packages?.controllers?.network,
+      hardware: metadata?.hardware_shortname, firmware: metadata?.firmware_version, unifiOs: uosManifest?.version,
+    },
+    collections: {},
+  };
+  for (const [ns, docs] of Object.entries(obj.collections)) {
+    const coll = ns.slice(ns.indexOf('.') + 1);
+    out.collections[ns] = docs.map(doc => {
+      const clean = walk(doc, '', coll);
+      // On a settings record, and only at its top level, "key" is the section's name.
+      if (coll === 'setting' && /^[a-z0-9_]{1,40}$/.test(doc.key)) clean.key = doc.key;
+      return clean;
+    });
+  }
+  return out;
+}
+
 document.addEventListener('click', async e => {
   // Click on field value → copy
   const valEl = e.target.closest('.field .value');
@@ -6004,8 +6170,7 @@ document.getElementById('reset').addEventListener('click', () => {
   window.scrollTo({ top: 0, behavior: 'smooth' });
 });
 
-document.getElementById('dl-json').addEventListener('click', () => {
-  if (!CURRENT) return;
+function fullExport() {
   const cm = CURRENT.consoleMeta || {};
   // Serialise the apps Set so JSON output stays clean
   const consoleMeta = { ...cm };
@@ -6018,7 +6183,15 @@ document.getElementById('dl-json').addEventListener('click', () => {
     collections: {},
   };
   for (const [ns, c] of CURRENT.collections) obj.collections[ns] = c.docs;
-  downloadJSON(obj, (CURRENT.fname || 'unifi-backup').replace(/\.(unf|unifi)$/i, '') + '.json');
+  return obj;
+}
+const exportName = () => (CURRENT.fname || 'unifi-backup').replace(/\.(unf|unifi)$/i, '');
+
+document.getElementById('dl-json').addEventListener('click', () => {
+  if (CURRENT) downloadJSON(fullExport(), `${exportName()}.json`);
+});
+document.getElementById('dl-json-redacted').addEventListener('click', () => {
+  if (CURRENT) downloadJSON(redactExport(fullExport()), `${exportName()}-redacted.json`);
 });
 
 window.addEventListener('dragover', e => e.preventDefault());
